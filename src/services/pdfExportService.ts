@@ -1,9 +1,12 @@
-import { PDFDocument, rgb, StandardFonts, degrees } from 'pdf-lib';
+import { PDFDocument, rgb, StandardFonts, degrees, type PDFFont } from 'pdf-lib';
 import type { TextElement, AddedTextBox, WhiteoutRect, FreehandDrawing, PlacedImage, SignatureItem } from '../types/editor';
+import type { PDFPageInfo } from '../types/pdf';
+import { computePageTextShifts } from '../utils/textReflow';
 
 export interface ExportPDFOptions {
   originalBuffer: ArrayBuffer;
   fileName: string;
+  pages?: PDFPageInfo[];
   editedTexts: TextElement[];
   whiteouts: WhiteoutRect[];
   addedTexts: AddedTextBox[];
@@ -42,12 +45,25 @@ export class PDFExportService {
   }
 
   /**
+   * Measure text width safely in PDF points
+   */
+  private static measureTextWidth(text: string, font: PDFFont, fontSize: number): number {
+    const sanitized = this.sanitizeText(text);
+    try {
+      return font.widthOfTextAtSize(sanitized, fontSize);
+    } catch {
+      return sanitized.length * fontSize * 0.55;
+    }
+  }
+
+  /**
    * Apply all modifications to the PDF and trigger download to the user's device
    */
   static async exportAndDownload(options: ExportPDFOptions): Promise<void> {
     const {
       originalBuffer,
       fileName,
+      pages: pageInfos = [],
       editedTexts,
       whiteouts,
       addedTexts,
@@ -117,89 +133,108 @@ export class PDFExportService {
       }
     });
 
-    // 4. Apply In-Place Text Edits and Deletions
+    // 4. Apply In-Place Text Edits, Deletions, and Column Reflow (2-pass: whiteouts first, then text)
+    const editsByPage = new Map<number, TextElement[]>();
     for (const edit of editedTexts) {
-      if (edit.pageIndex >= pages.length) continue;
-      const page = pages[edit.pageIndex];
+      const list = editsByPage.get(edit.pageIndex) || [];
+      list.push(edit);
+      editsByPage.set(edit.pageIndex, list);
+    }
 
-      const font = selectFont(edit.isBold, edit.isItalic, edit.fontFamily, edit.familyCategory);
-      const fontSize = Math.max(6, edit.fontSize);
-      const lineHeight = fontSize * 1.2;
+    for (const [pageIdx, pageEdits] of editsByPage.entries()) {
+      if (pageIdx >= pages.length) continue;
+      const page = pages[pageIdx];
+      const pageInfo = pageInfos.find((p) => p.pageIndex === pageIdx);
+      const detectedWords = pageInfo?.detectedWords || [];
 
-      // Word wrapping logic to stay within column boundaries
-      const maxWidth = edit.maxWidth || Math.max(edit.pdfWidth, 250);
-      const rawText = edit.currentText || '';
-      const rawLines = rawText.split('\n');
-      const lines: string[] = [];
-
-      for (const rLine of rawLines) {
-        const words = rLine.split(' ');
-        let currentLine = '';
-        for (const w of words) {
-          const testLine = currentLine ? `${currentLine} ${w}` : w;
-          const sanitizedTest = this.sanitizeText(testLine);
-          let testWidth = 0;
-          try {
-            testWidth = font.widthOfTextAtSize(sanitizedTest, fontSize);
-          } catch {
-            testWidth = sanitizedTest.length * fontSize * 0.55;
-          }
-
-          if (testWidth > maxWidth && currentLine) {
-            lines.push(currentLine);
-            currentLine = w;
-          } else {
-            currentLine = testLine;
-          }
-        }
-        if (currentLine) lines.push(currentLine);
-      }
-
-      const totalLines = Math.max(1, lines.length);
-
-      // Measure actual maximum width across lines
-      let maxLineWidth = 0;
-      for (const line of lines) {
-        const sanitized = this.sanitizeText(line);
-        let w = 0;
-        try {
-          w = font.widthOfTextAtSize(sanitized, fontSize);
-        } catch {
-          w = sanitized.length * fontSize * 0.55;
-        }
-        if (w > maxLineWidth) maxLineWidth = w;
-      }
-
-      // Exact tight bounding box for the whiteout rectangle:
-      // Cap height & ascenders reach up to ~0.80 * fontSize above baseline.
-      // Descenders reach down to ~0.22 * fontSize below baseline.
-      // 2pt horizontal padding ensures bold stroke edges are 100% hidden,
-      // while staying strictly clear of lines above or below!
-      const padX = 2;
-      const coverWidth = Math.max(edit.pdfWidth, maxLineWidth) + padX * 2;
-
-      const bottomDescender = 0.22 * fontSize;
-      const topAscender = 0.80 * fontSize;
-      const lowestY = edit.pdfY - (totalLines - 1) * lineHeight - bottomDescender;
-      const coverHeight = (totalLines - 1) * lineHeight + topAscender + bottomDescender;
-
-      page.drawRectangle({
-        x: Math.max(0, edit.pdfX - padX),
-        y: Math.max(0, lowestY),
-        width: coverWidth,
-        height: coverHeight,
-        color: rgb(1, 1, 1), // Pure white cover
+      const { shiftByWordId, linesByEditId } = computePageTextShifts({
+        detectedWords,
+        editedTexts: pageEdits,
+        verticalLines: pageInfo?.verticalLines || [],
+        horizontalLines: pageInfo?.horizontalLines || [],
+        measureWidth: (text, fontSize, element) => {
+          const f = selectFont(element.isBold, element.isItalic, element.fontFamily, element.familyCategory);
+          return this.measureTextWidth(text, f, fontSize);
+        },
       });
 
-      // If text was modified (not deleted) and has replacement text
-      if (!edit.isDeleted && lines.length > 0 && lines.some((l) => l.trim() !== '')) {
+      const padX = 2;
+      const editIdSet = new Set(pageEdits.map((e) => e.id));
+
+      // PASS 1: Draw all whiteout rectangles at original positions (and wrapped areas)
+      for (const edit of pageEdits) {
+        const font = selectFont(edit.isBold, edit.isItalic, edit.fontFamily, edit.familyCategory);
+        const fontSize = Math.max(6, edit.fontSize);
+        const lineHeight = fontSize * 1.2;
+        const bottomDescender = 0.22 * fontSize;
+        const topAscender = 0.80 * fontSize;
+        const shiftY = shiftByWordId.get(edit.id) || 0;
+
+        // Cover original text position
+        page.drawRectangle({
+          x: Math.max(0, edit.pdfX - padX),
+          y: Math.max(0, edit.pdfY - bottomDescender),
+          width: edit.pdfWidth + padX * 2,
+          height: topAscender + bottomDescender,
+          color: rgb(1, 1, 1),
+        });
+
+        // Cover wrapped multi-line footprint at shifted position
+        if (!edit.isDeleted) {
+          const lines = linesByEditId.get(edit.id) || [];
+          const totalLines = Math.max(1, lines.length);
+          let maxLineWidth = 0;
+          for (const line of lines) {
+            const w = this.measureTextWidth(line, font, fontSize);
+            if (w > maxLineWidth) maxLineWidth = w;
+          }
+
+          const lowestY = edit.pdfY - shiftY - (totalLines - 1) * lineHeight - bottomDescender;
+          const coverHeight = (totalLines - 1) * lineHeight + topAscender + bottomDescender;
+          page.drawRectangle({
+            x: Math.max(0, edit.pdfX - padX),
+            y: Math.max(0, lowestY),
+            width: Math.max(edit.pdfWidth, maxLineWidth) + padX * 2,
+            height: coverHeight,
+            color: rgb(1, 1, 1),
+          });
+        }
+      }
+
+      // Cover original positions of unedited words that shifted down
+      for (const word of detectedWords) {
+        if (editIdSet.has(word.id)) continue;
+        const shiftY = shiftByWordId.get(word.id) || 0;
+        if (shiftY <= 0.5) continue;
+
+        const bottomDescender = 0.22 * word.fontSize;
+        const topAscender = 0.80 * word.fontSize;
+        page.drawRectangle({
+          x: Math.max(0, word.pdfX - padX),
+          y: Math.max(0, word.pdfY - bottomDescender),
+          width: word.pdfWidth + padX * 2,
+          height: topAscender + bottomDescender,
+          color: rgb(1, 1, 1),
+        });
+      }
+
+      // PASS 2: Draw all modified texts and shifted unedited words at their new Y positions
+      for (const edit of pageEdits) {
+        if (edit.isDeleted) continue;
+        const lines = linesByEditId.get(edit.id) || [];
+        if (lines.length === 0 || !lines.some((l) => l.trim() !== '')) continue;
+
+        const font = selectFont(edit.isBold, edit.isItalic, edit.fontFamily, edit.familyCategory);
+        const fontSize = Math.max(6, edit.fontSize);
+        const lineHeight = fontSize * 1.2;
+        const shiftY = shiftByWordId.get(edit.id) || 0;
         const color = this.hexToRgb(edit.color || '#000000');
 
         lines.forEach((line, lineIdx) => {
           const sanitized = this.sanitizeText(line);
           if (!sanitized) return;
 
-          const lineY = edit.pdfY - lineIdx * lineHeight;
+          const lineY = edit.pdfY - shiftY - lineIdx * lineHeight;
           page.drawText(sanitized, {
             x: edit.pdfX,
             y: lineY,
@@ -207,6 +242,24 @@ export class PDFExportService {
             font,
             color,
           });
+        });
+      }
+
+      for (const word of detectedWords) {
+        if (editIdSet.has(word.id)) continue;
+        const shiftY = shiftByWordId.get(word.id) || 0;
+        if (shiftY <= 0.5) continue;
+
+        const sanitized = this.sanitizeText(word.text);
+        if (!sanitized) continue;
+
+        const font = selectFont(word.isBold, word.isItalic, word.fontFamily, word.familyCategory);
+        page.drawText(sanitized, {
+          x: word.pdfX,
+          y: word.pdfY - shiftY,
+          size: Math.max(6, word.fontSize),
+          font,
+          color: rgb(0, 0, 0),
         });
       }
     }

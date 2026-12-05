@@ -5,6 +5,8 @@ import { Bold, Italic, Minus, Plus, Trash2, Check, X } from 'lucide-react';
 interface InlineTextEditorProps {
   element: TextElement;
   zoom: number;
+  displayOffsetY?: number;
+  onDraftChange?: (draft: TextElement) => void;
   onSave: (updated: TextElement) => void;
   onDelete: (element: TextElement) => void;
   onClose: () => void;
@@ -23,6 +25,8 @@ const FONT_SIZES = [7, 8, 9, 10, 11, 12, 13, 14, 16, 18, 20, 24, 28, 32];
 export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
   element,
   zoom,
+  displayOffsetY = 0,
+  onDraftChange,
   onSave,
   onDelete,
   onClose,
@@ -35,7 +39,7 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
     (element.familyCategory as 'sans-serif' | 'serif' | 'monospace') || 'sans-serif'
   );
   const [color, setColor] = useState(element.color || '#000000');
-  const inputRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     setText(element.currentText);
@@ -51,6 +55,22 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
       inputRef.current?.select();
     });
   }, [element]);
+
+  useEffect(() => {
+    if (!onDraftChange) return;
+    onDraftChange({
+      ...element,
+      currentText: text,
+      isDeleted: false,
+      isBold,
+      isItalic,
+      fontSize,
+      fontFamily: fontFamilyCategory,
+      familyCategory: fontFamilyCategory,
+      cssFontFamily: buildCssFontFamily(element, fontFamilyCategory),
+      color,
+    });
+  }, [text, isBold, isItalic, fontSize, fontFamilyCategory, color, element, onDraftChange]);
 
   const commitEdit = useCallback(() => {
     const trimmed = text.trim();
@@ -73,7 +93,7 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
   }, [text, element, onSave, onDelete, isBold, isItalic, fontSize, fontFamilyCategory, color]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') {
+    if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       commitEdit();
     } else if (e.key === 'Escape') {
@@ -97,9 +117,15 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
     fontWeight: isBold ? 700 : 400,
     fontStyle: isItalic ? 'italic' : 'normal',
     color: color,
-    lineHeight: 1.0,
+    lineHeight: 1.2,
     letterSpacing: '0px',
   };
+
+  const maxColWidthPx = Math.max(
+    element.screenWidth * zoom,
+    (element.maxWidth || Math.max(element.screenWidth, 250)) * zoom
+  );
+  const minBoxWidthPx = Math.min(maxColWidthPx, Math.max(element.screenWidth * zoom, 20));
 
   const padX = 2;
   const padY = 1;
@@ -109,7 +135,7 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
       className="absolute z-50"
       style={{
         left: `${element.screenX * zoom - padX}px`,
-        top: `${element.screenY * zoom - padY}px`,
+        top: `${(element.screenY + displayOffsetY) * zoom - padY}px`,
       }}
       onClick={(e) => e.stopPropagation()}
       onDoubleClick={(e) => e.stopPropagation()}
@@ -264,29 +290,46 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
         }}
       >
         <div
-          className="inline-grid items-center bg-white"
-          style={{ minWidth: `${Math.max(element.screenWidth * zoom, (text.length + 1) * fontSizePx * 0.62, 20)}px` }}
+          className="inline-grid items-stretch bg-white"
+          style={{
+            gridTemplateColumns: 'minmax(0, 1fr)',
+            minWidth: `${minBoxWidthPx}px`,
+            maxWidth: `${maxColWidthPx}px`,
+          }}
         >
-          {/* Invisible mirror span for auto-width */}
-          <span
+          {/* Invisible mirror div for auto-width & multi-line auto-height within column */}
+          <div
             aria-hidden
-            className="invisible whitespace-pre pointer-events-none select-none"
-            style={{ ...typoStyle, gridArea: '1/1/2/2', paddingRight: '2px' }}
+            className="invisible pointer-events-none select-none"
+            style={{
+              ...typoStyle,
+              gridArea: '1/1/2/2',
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'break-word',
+              wordBreak: 'break-word',
+              paddingRight: '2px',
+            }}
           >
-            {text || '\u00a0'}
-          </span>
+            {(text || '\u00a0') + (text.endsWith('\n') ? '\u200b' : '')}
+          </div>
 
-          {/* Actual input */}
-          <input
+          {/* Actual multi-line column-constrained textarea */}
+          <textarea
             ref={inputRef}
-            type="text"
+            rows={1}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onBlur={commitEdit}
             onKeyDown={handleKeyDown}
             spellCheck={false}
-            className="bg-white border-0 outline-none p-0 m-0 w-full"
-            style={{ ...typoStyle, gridArea: '1/1/2/2' }}
+            className="bg-white border-0 outline-none p-0 m-0 w-full h-full resize-none overflow-hidden"
+            style={{
+              ...typoStyle,
+              gridArea: '1/1/2/2',
+              whiteSpace: 'pre-wrap',
+              overflowWrap: 'break-word',
+              wordBreak: 'break-word',
+            }}
           />
         </div>
 
@@ -298,7 +341,7 @@ export const InlineTextEditor: React.FC<InlineTextEditorProps> = ({
 
         {/* Shortcut hint */}
         <div className="absolute -bottom-[18px] left-0 text-[9px] bg-gray-800 text-white px-1.5 py-0.5 rounded shadow pointer-events-none whitespace-nowrap opacity-90 z-50">
-          Enter ↵ save · Esc cancel · Ctrl+B bold · Ctrl+I italic
+          Enter ↵ save · Shift+Enter newline · Esc cancel · Ctrl+B bold · Ctrl+I italic
         </div>
       </div>
     </div>

@@ -1,15 +1,20 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useEditor } from '../../context/EditorContext';
-import type { DetectedWord } from '../../types/pdf';
+import type { DetectedWord, HorizontalLine, VerticalLine } from '../../types/pdf';
 import type { TextElement } from '../../types/editor';
 import { InlineTextEditor } from './InlineTextEditor';
+import { computePageTextShifts, measureCssTextWidth } from '../../utils/textReflow';
 
 interface TextDetectionLayerProps {
   pageIndex: number;
   detectedWords: DetectedWord[];
+  verticalLines?: VerticalLine[];
+  horizontalLines?: HorizontalLine[];
+  pageWidth: number;
   pageHeight: number;
   zoom: number;
   canvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  renderVersion?: number;
 }
 
 /**
@@ -81,12 +86,87 @@ function buildCssFontFamily(word: DetectedWord): string {
   return 'Arial, Helvetica, -apple-system, sans-serif';
 }
 
+/**
+ * Renders a crisp high-DPI crop of an unedited PDF word at its shifted vertical position.
+ */
+const ShiftedWordSnapshot: React.FC<{
+  word: DetectedWord;
+  zoom: number;
+  pageWidth: number;
+  canvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  renderVersion?: number;
+}> = ({ word, zoom, pageWidth, canvasRef, renderVersion = 0 }) => {
+  const snapRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    const src = canvasRef?.current;
+    const dst = snapRef.current;
+    if (!src || !dst || src.width === 0 || src.height === 0) return;
+
+    const cssPageWidth = pageWidth * zoom;
+    if (cssPageWidth <= 0) return;
+
+    const scale = src.width / cssPageWidth;
+    const pad = 1;
+    const sx = Math.max(0, Math.floor((word.cx - pad) * zoom * scale));
+    const sy = Math.max(0, Math.floor((word.cy - pad) * zoom * scale));
+    const sw = Math.min(src.width - sx, Math.max(1, Math.ceil((word.cwidth + pad * 2) * zoom * scale)));
+    const sh = Math.min(src.height - sy, Math.max(1, Math.ceil((word.cheight + pad * 2) * zoom * scale)));
+
+    if (sw <= 0 || sh <= 0) return;
+
+    dst.width = sw;
+    dst.height = sh;
+    dst.style.width = `${sw / scale}px`;
+    dst.style.height = `${sh / scale}px`;
+
+    const ctx = dst.getContext('2d');
+    if (!ctx) return;
+    ctx.clearRect(0, 0, sw, sh);
+    ctx.drawImage(src, sx, sy, sw, sh, 0, 0, sw, sh);
+  }, [word, zoom, pageWidth, canvasRef, renderVersion]);
+
+  if (renderVersion <= 0) {
+    return (
+      <span
+        className="pointer-events-none whitespace-pre block"
+        style={{
+          fontSize: `${word.fontSize * zoom}px`,
+          fontFamily: buildCssFontFamily(word),
+          fontWeight: word.isBold ? 700 : 400,
+          fontStyle: word.isItalic ? 'italic' : 'normal',
+          color: '#000000',
+          lineHeight: 1.0,
+        }}
+      >
+        {word.text}
+      </span>
+    );
+  }
+
+  return (
+    <canvas
+      ref={snapRef}
+      className="pointer-events-none block"
+      style={{
+        mixBlendMode: 'multiply',
+        marginLeft: `${-1 * zoom}px`,
+        marginTop: `${-1 * zoom}px`,
+      }}
+    />
+  );
+};
+
 export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
   pageIndex,
   detectedWords,
+  verticalLines = [],
+  horizontalLines = [],
+  pageWidth,
   pageHeight: _pageHeight,
   zoom,
   canvasRef,
+  renderVersion = 0,
 }) => {
   const {
     activeTool,
@@ -97,6 +177,25 @@ export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
   } = useEditor();
 
   const [activeEditingElement, setActiveEditingElement] = useState<TextElement | null>(null);
+  const [draftEdit, setDraftEdit] = useState<TextElement | null>(null);
+
+  const pageEdits = useMemo(
+    () => editedTexts.filter((item) => item.pageIndex === pageIndex),
+    [editedTexts, pageIndex]
+  );
+
+  const { shiftByWordId } = useMemo(
+    () =>
+      computePageTextShifts({
+        detectedWords,
+        editedTexts: pageEdits,
+        verticalLines,
+        horizontalLines,
+        measureWidth: measureCssTextWidth,
+        draftEdit,
+      }),
+    [detectedWords, pageEdits, verticalLines, horizontalLines, draftEdit]
+  );
 
   const handleWordTrigger = (e: React.MouseEvent, word: DetectedWord) => {
     e.stopPropagation();
@@ -106,9 +205,10 @@ export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
     }
 
     // If already edited, re-open the editor with existing values
-    const existing = editedTexts.find((item) => item.id === word.id);
+    const existing = pageEdits.find((item) => item.id === word.id);
     if (existing) {
       setActiveEditingElement(existing);
+      setDraftEdit(existing);
       return;
     }
 
@@ -145,6 +245,7 @@ export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
     };
 
     setActiveEditingElement(newElement);
+    setDraftEdit(newElement);
   };
 
   /*
@@ -156,28 +257,65 @@ export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
 
   return (
     <div className="absolute inset-0 z-30 pointer-events-auto">
-      {/* ──────────────────────────────────
-          1.  Word hit-targets & cover patches
-          ────────────────────────────────── */}
+      {/* ─────────────────────────────────────────────────────────────
+          PASS 1: Whiteout covers at ORIGINAL positions (below shifted text)
+          ───────────────────────────────────────────────────────────── */}
       {detectedWords.map((word) => {
         const isCurrentlyEditing = activeEditingElement?.id === word.id;
-        const edit = editedTexts.find((item) => item.id === word.id);
+        const edit = pageEdits.find((item) => item.id === word.id);
+        const shiftY = shiftByWordId.get(word.id) || 0;
         const isDeleted = edit?.isDeleted;
         const isModified = edit && !edit.isDeleted && edit.currentText !== word.text;
-        const needsCover = isDeleted || isModified || isCurrentlyEditing;
+        const needsOriginalCover = isDeleted || isModified || isCurrentlyEditing || shiftY > 0.5;
 
-        // Position and size at zoom
+        if (!needsOriginalCover) return null;
+
+        return (
+          <div
+            key={`cover-${word.id}`}
+            className="absolute pointer-events-none"
+            style={{
+              left: `${word.cx * zoom - padX}px`,
+              top: `${word.cy * zoom - padY}px`,
+              width: `${word.cwidth * zoom + padX * 2}px`,
+              height: `${word.cheight * zoom + padY * 2}px`,
+              background: '#ffffff',
+              zIndex: 32,
+            }}
+          />
+        );
+      })}
+
+      {/* ─────────────────────────────────────────────────────────────
+          PASS 2: Word hit-targets, shifted words, and modified wrapped text
+          ───────────────────────────────────────────────────────────── */}
+      {detectedWords.map((word) => {
+        const isCurrentlyEditing = activeEditingElement?.id === word.id;
+        const edit = pageEdits.find((item) => item.id === word.id);
+        const shiftY = shiftByWordId.get(word.id) || 0;
+        const isDeleted = edit?.isDeleted;
+        const isModified = edit && !edit.isDeleted && edit.currentText !== word.text;
+        const isShiftedUnedited = !isDeleted && !isModified && !isCurrentlyEditing && shiftY > 0.5;
+
+        if (isDeleted || isCurrentlyEditing) {
+          return null;
+        }
+
+        // Position and size at zoom (offset vertically when shifted by wrapped text above)
         const editFontSize = edit?.fontSize || word.fontSize;
         const sizeRatio = editFontSize / word.fontSize;
         const extraH = sizeRatio > 1 ? (sizeRatio - 1) * word.cheight * zoom : 0;
 
+        const shiftedCy = word.cy + shiftY;
         const left = word.cx * zoom - padX;
-        const top  = word.cy * zoom - padY;
+        const top = shiftedCy * zoom - padY;
 
-        // Cover width covers whichever is wider: original word or replacement text
-        const currentTextLen = (edit?.currentText || word.text).length;
-        const estimatedTextW = currentTextLen * (editFontSize * zoom * 0.62);
-        const minW = Math.max(word.cwidth * zoom, estimatedTextW) + padX * 2;
+        // Column-constrained max width so whiteout & wrapped text never cross into adjacent columns
+        const maxColWidthPx = Math.max(
+          word.cwidth * zoom,
+          (edit?.maxWidth || word.maxWidth || Math.max(word.cwidth, 250)) * zoom
+        );
+        const minW = word.cwidth * zoom + padX * 2;
         const minH = word.cheight * zoom + padY * 2 + extraH;
 
         const cssFontFamily = edit?.cssFontFamily || buildCssFontFamily(word);
@@ -194,61 +332,79 @@ export const TextDetectionLayer: React.FC<TextDetectionLayerProps> = ({
             }}
             onDoubleClick={(e) => handleWordTrigger(e, word)}
             className={`absolute select-none ${
-              needsCover ? '' : 'cursor-text hover:bg-blue-400/15 hover:ring-1 hover:ring-blue-400 rounded-xs'
+              isModified ? '' : 'cursor-text hover:bg-blue-400/15 hover:ring-1 hover:ring-blue-400 rounded-xs'
             }`}
             style={{
-              left:      `${needsCover ? left : word.cx * zoom}px`,
-              top:       `${needsCover ? top  : word.cy * zoom}px`,
-              minWidth:  `${needsCover ? minW : Math.max(8, word.cwidth * zoom)}px`,
-              minHeight: `${needsCover ? minH : Math.max(10, word.cheight * zoom)}px`,
-              width:     needsCover ? 'max-content' : undefined,
-              height:    needsCover ? 'max-content' : undefined,
-              ...(needsCover
-                ? { background: '#ffffff', zIndex: 35 }   // solid white covers old canvas text
-                : {}),
+              left:      `${isModified ? left : word.cx * zoom}px`,
+              top:       `${isModified ? top  : shiftedCy * zoom}px`,
+              minWidth:  `${isModified ? minW : Math.max(8, word.cwidth * zoom)}px`,
+              maxWidth:  isModified ? `${maxColWidthPx + padX * 2}px` : undefined,
+              minHeight: `${isModified ? minH : Math.max(10, word.cheight * zoom)}px`,
+              width:     isModified ? 'fit-content' : undefined,
+              height:    isModified ? 'fit-content' : undefined,
+              zIndex:    isModified ? 34 : 35,
+              ...(isModified ? { background: '#ffffff' } : {}),
             }}
-            title={needsCover ? undefined : 'Double-click to edit'}
+            title={isModified ? undefined : 'Double-click to edit'}
           >
-            {/* When text was modified, render the NEW text on the white cover (NEVER while currently editing it!) */}
-            {isModified && !isCurrentlyEditing && (
+            {/* When text was modified, render the NEW text wrapped inside the same column */}
+            {isModified && (
               <div
                 style={{
                   padding: `${padY}px ${padX}px`,
-                  whiteSpace: 'pre',
+                  whiteSpace: 'pre-wrap',
+                  overflowWrap: 'break-word',
+                  wordBreak: 'break-word',
                   fontSize: `${fontSize * zoom}px`,
                   fontFamily: cssFontFamily,
                   fontWeight: isBold ? 700 : 400,
                   fontStyle: isItalic ? 'italic' : 'normal',
                   color: textColor,
-                  lineHeight: 1.0,
-                  width: 'max-content',
+                  lineHeight: 1.2,
+                  maxWidth: `${maxColWidthPx}px`,
                 }}
               >
                 {edit.currentText}
               </div>
             )}
 
-            {/* When deleted, the solid white div alone is enough */}
+            {/* When unedited word shifted down due to wrapping above, draw crisp snapshot */}
+            {isShiftedUnedited && (
+              <ShiftedWordSnapshot
+                word={word}
+                zoom={zoom}
+                pageWidth={pageWidth}
+                canvasRef={canvasRef}
+                renderVersion={renderVersion}
+              />
+            )}
           </div>
         );
       })}
 
       {/* ──────────────────────────────────
-          2.  Direct on-page inline editor
+          3.  Direct on-page inline editor
           ────────────────────────────────── */}
       {activeEditingElement && (
         <InlineTextEditor
           element={activeEditingElement}
           zoom={zoom}
+          displayOffsetY={shiftByWordId.get(activeEditingElement.id) || 0}
+          onDraftChange={setDraftEdit}
           onSave={(updated) => {
             saveTextEdit(updated);
             setActiveEditingElement(null);
+            setDraftEdit(null);
           }}
           onDelete={(el) => {
             deleteTextElement(el);
             setActiveEditingElement(null);
+            setDraftEdit(null);
           }}
-          onClose={() => setActiveEditingElement(null)}
+          onClose={() => {
+            setActiveEditingElement(null);
+            setDraftEdit(null);
+          }}
         />
       )}
     </div>

@@ -283,6 +283,7 @@ export const EditorProvider: React.FC<{ children: React.ReactNode }> = ({ childr
       await PDFExportService.exportAndDownload({
         originalBuffer: docState.arrayBuffer,
         fileName: targetName,
+        pages: docState.pages,
         editedTexts,
         whiteouts,
         addedTexts,

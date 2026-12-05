@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { useEditor } from '../../context/EditorContext';
 import { PDFJSService } from '../../services/pdfjsService';
 import type { PDFPageInfo } from '../../types/pdf';
@@ -21,6 +21,7 @@ export const PageView: React.FC<PageViewProps> = ({ pageInfo }) => {
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const [renderVersion, setRenderVersion] = useState(0);
 
   const pageIndex = pageInfo.pageIndex;
   const rotation = docState.rotations[pageIndex] || 0;
@@ -32,11 +33,17 @@ export const PageView: React.FC<PageViewProps> = ({ pageInfo }) => {
     const canvas = canvasRef.current;
     if (!canvas || isDeleted) return;
 
-    PDFJSService.renderPage(pageIndex, canvas, zoom, rotation).catch((err) => {
-      if (!isCancelled) {
-        console.error('Error rendering page:', err);
-      }
-    });
+    PDFJSService.renderPage(pageIndex, canvas, zoom, rotation)
+      .then(() => {
+        if (!isCancelled) {
+          setRenderVersion((v) => v + 1);
+        }
+      })
+      .catch((err) => {
+        if (!isCancelled) {
+          console.error('Error rendering page:', err);
+        }
+      });
 
     return () => {
       isCancelled = true;
@@ -153,9 +160,13 @@ export const PageView: React.FC<PageViewProps> = ({ pageInfo }) => {
       <TextDetectionLayer
         pageIndex={pageIndex}
         detectedWords={pageInfo.detectedWords}
+        verticalLines={pageInfo.verticalLines}
+        horizontalLines={pageInfo.horizontalLines}
+        pageWidth={pageInfo.width}
         pageHeight={pageInfo.height}
         zoom={zoom}
         canvasRef={canvasRef}
+        renderVersion={renderVersion}
       />
 
       {/* 7. Drawing / Eraser / Tool Interaction Layer */}

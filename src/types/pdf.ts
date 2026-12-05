@@ -21,6 +21,18 @@ export interface DetectedWord {
   maxWidth?: number;
 }
 
+export interface VerticalLine {
+  x: number;
+  top: number;
+  bottom: number;
+}
+
+export interface HorizontalLine {
+  y: number;
+  left: number;
+  right: number;
+}
+
 export interface PDFPageInfo {
   pageNumber: number;
   pageIndex: number;
@@ -28,6 +40,8 @@ export interface PDFPageInfo {
   height: number;      // Viewport height at scale 1.0 (points)
   rotation: number;
   detectedWords: DetectedWord[];
+  verticalLines?: VerticalLine[];
+  horizontalLines?: HorizontalLine[];
 }
 
 export interface PDFDocState {
